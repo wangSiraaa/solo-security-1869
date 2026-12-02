@@ -129,3 +129,123 @@ OLD_DIGEST=$(./duty-tape --root /tmp/duty-old status |
 ```
 
 撤销令是后续效力控制和追加审计事件，不是历史橡皮擦：已复制到其他值班台的文件不会被本程序删除，`table_copied/external_copy_noticed` 事件也仍在哈希链账本中。
+
+## 可分发的寄存对账
+
+接带恢复台现在附带 `duty_tape.custody`：在原有值班磁带和柜位挂载之上，收纳**已签名的实际交收票**，并生成可分发给外馆/客户的寄存对账。这里实现题目允许的第一种应答：**每宗案先封各自的具名交收册，再给不同客户派出各自只读副本**；没有另建第二种“在线事件总簿挑单”仓储对象。柜内监督员仍可凭请求号和准入说明，把任一总额展开为逐票出处清单。
+
+### 收纳与核物边界
+
+每张票在进入封册前必须通过：
+
+1. **真实签字**：票本身使用与制品相同的 `TestSealer` HMAC 信封；伪造、改摘要或换密钥都会拒绝。生产环境应替换为受托签名设备。
+2. **阅卷员角色与任职区间**：`reviewers.json`/CSV 记录 `person_id`、角色、柜位、可服务案号和 `valid_from/valid_to`；盖签时间必须落在区间内，且柜位/案号范围匹配。同一人可同时服务红、绿两案，但每张票只按当前有效更正拥有一个当前案号。
+3. **当时在挂柜位**：票以稳定 `locker_id` 引用柜位。解析器遍历不可变 `catalogs/cat-*` 中已验签的 `lockers` 快照，选择盖签时间之前的密封柜表代次，并核对票上房间编号与该代次 `locker_number`。搬迁拆并后当前柜号改变时，旧日票仍按盖签时旧册核物，不会拿当前号反查或替换。
+4. **每票字段**：`document_no`（单据号，允许跨客户/跨案同号）、`platform_sequence`（台上原序号）、`item_count`（取到几件）、业务日期、签字时间、签字人、柜位和票摘要。
+
+### 授权请求与粒度
+
+外馆请求必须携带：
+
+- `request_id`：同一请求重试时返回同一份已提交签名回执；不同载荷复用该 ID 会报冲突；
+- `grant_id` / `external_id`：本地登记的签名准入说明；授权只含它有权问的案号（最多两个）；
+- `date`：严格按票的 `business_date` 选当日封册；请求第二日不会回退抽取第一日旧票，也不会泄露第一日总额；
+- `granularity`：`aggregate`（只给总额）、`ticket`（给逐票出处和签名票信封）、`evidence`（额外内联封册）；请求粒度不得超过 grant 的 `max_granularity`；
+- `delivery_version`：外馆留存交件版本标签；可选 `book_versions={"RED":1}` 显式钉住旧封册，用旧份实签重算旧结余。
+
+只有获准案下、且已通过收纳校验的实交票会进入应答。跨案更正只记录一次，并把该票的唯一当前归属从旧案转到新案；当前各案封册的票集合互不重叠，`verify_current_allocation_once()` 会检查每个票 UID 只在一个当前案册中计数。
+
+### 更正、作废续发与断联
+
+记错案号的票不能直接改原始记录。必须提交并验签 `custody-correction/v1`，且 `from_case_id` 等于该票当前案；应用后：
+
+- 更正只追加到 `custody/corrections.jsonl`，并向终端哈希账本写一次 `custody_correction_applied`；重复同一 `correction_id` 返回 `already_applied`，不会再生成新版本；
+- 受影响的两个案分别生成新的密封交收册（例如红卷 v1=3 → v2=2，绿卷 v1=1 → v2=2，其中转入票保留 `corrected_in` 和原票摘要）；
+- 两本旧册分别写入签名 `void.json`，索引标记 `voided_superseded` 并指向续发册；旧 `book.json` 不被改写，仍可离线验签并重算旧余额；
+- 红馆当前请求只确认红卷现有的两件；绿馆当前请求才确认转入票。更正元数据可在红册修订说明中出现，但转入票不计入红卷当前总额，因此同一更正不会同时计到两个外馆的当前账。
+
+断联时，外馆持有的旧只读册只能证明**该旧册发件时点的数额**。`offline_old_account()` 会明确返回 `can_prove_issuance_amount=true`、`can_sign_current_no_change=false`；若已知存在尚未收到的更正，可选择返回带 `pending_correction_ids` 警告的旧账，或 `wait_for_correction_book` 暂候，不能签“当前无变更”。
+
+### 状态目录与离线副本
+
+```text
+state/custody/
+  reviewers.json                 # 阅卷员角色、柜位/案范围和任职区间
+  cases.json                     # 案号 → 具名案卷
+  tickets.jsonl                  # 已验签原始交收票 + 收纳核验事实（只追加）
+  corrections.jsonl               # 已验签跨案更正（只追加，每更正一次）
+  voids.jsonl                     # 旧封册作废回执
+  books/index.json               # 案+日期 → 当前册、版本、路径、作废/续发关系
+  books/<CASE>/<DATE>/vNNN/
+    book.json                    # 密封具名交收册（含逐票信封、总额、更正）
+    void.json                    # 旧册被哪条更正作废、被哪本新册替代
+  grants/<GRANT_ID>.json         # 外馆准入说明
+  clearances/<CLEARANCE_ID>.json # 监督员本次请求的准入说明
+  requests/<REQUEST_ID>.json      # 幂等请求原文
+  statements/<REQUEST_ID>.json    # 密封对账回执（重查返回同一摘要）
+  traces/<REQUEST_ID>.json        # 监督员总额→逐票出处清单
+```
+
+`export-request` 对 `ticket`/`evidence` 粒度请求会把请求涉及的每一案当前/钉版 `book.json`（若导出的是已作废旧册，还会带上 `void.json` 和签名更正链）以及该请求的 `statement.json` 复制到客户目录，文件设为只读；`aggregate` 粒度只导出密封总额回执，不导出含逐票内容的封册。客户可用：
+
+```bash
+python3 -m duty_tape custody verify-book --file /path/to/EXT-RED/RED/2026-12-01/v002/book.json
+```
+
+完全离线逐票对数。监督员追溯则用请求绑定的 clearance：
+
+```bash
+./duty-tape --root /tmp/duty-state custody trace \
+  --request-id REQ-RED-AFTER \
+  --clearance-file /tmp/clearance.json
+```
+
+### CLI 快速流程
+
+先像原有流程一样挂载真实柜位表，然后：
+
+```bash
+ROOT=/tmp/duty-custody-state
+WS=/workspace
+
+# 阅卷员任职/角色/柜位/可服务案（CSV 中 case_ids 可用逗号、分号或竖线分隔）
+cat > /tmp/reviewers.csv <<'CSV'
+assignment_id,person_id,name,role,locker_id,case_ids,valid_from,valid_to
+ROLE-MO,M-MO,莫持,reviewer,L-A,RED;GREEN,2026-12-01T00:00:00+00:00,2026-12-31T23:59:59+00:00
+CSV
+./duty-tape --root "$ROOT" custody register-reviewers --file /tmp/reviewers.csv
+./duty-tape --root "$ROOT" custody register-case --case-id RED --case-name 寄存红卷
+./duty-tape --root "$ROOT" custody register-case --case-id GREEN --case-name 寄存绿卷
+
+# 生成并收纳签名票（实际使用时票应由交收/签字环节产出为 JSON 信封）
+./duty-tape --root "$ROOT" custody new-ticket \
+  --ticket-uid T-RED-03 --document-no RED-RECV-03 --case-id RED \
+  --date 2026-12-01 --signed-at 2026-12-01T08:30:00+00:00 \
+  --signer-id M-MO --signer-name 莫持 --locker-id L-A \
+  --room-number 甲柜-101 --platform-sequence 3 --item-count 1 \
+  --out /tmp/T-RED-03.json
+./duty-tape --root "$ROOT" custody ingest-tickets --file /tmp/T-RED-03.json
+
+# 封册、授权、请求、导出和监督追溯
+./duty-tape --root "$ROOT" custody seal-book --case-id RED --date 2026-12-01
+./duty-tape --root "$ROOT" custody new-grant --grant-id G-RED \
+  --external-id EXT-RED --external-name 红卷外馆 --case-id RED \
+  --max-granularity ticket --out /tmp/G-RED.json
+./duty-tape --root "$ROOT" custody register-grant --file /tmp/G-RED.json
+./duty-tape --root "$ROOT" custody answer-request \
+  --request-id REQ-RED-001 --grant-id G-RED --external-id EXT-RED \
+  --case-id RED --date 2026-12-01 --granularity ticket \
+  --delivery-version RED-DAY1-v1 --out /tmp/REQ-RED-001.statement.json
+./duty-tape --root "$ROOT" custody export-request --request-id REQ-RED-001 --to /tmp/red-copy
+```
+
+更正带由 `custody new-correction` 生成签名信封，再用 `custody apply-correction --file /tmp/correction.json` 应用；它会自动分别作废并续发红、绿两册。重复提交同一更正或同一请求不会重复计数。
+
+### 验收演示与测试
+
+```bash
+python3 custody_demo.py
+python3 -m unittest discover -s tests -v
+```
+
+`custody_demo.py` 会实际断言题目指定的链路：普通不跨案常例；第一班莫持在 `L-A` 为红卷签三件、绿卷签一件，仅有红卷首日权限的外馆看到 `3`；签名更正后红卷当前为 `2`、绿卷为 `2`；第二日请求拿不到首日数；同号 `DUP-DOC-001` 分属两个授权客户时不合并；断联后同一 `request_id` 重查得到同一签名回执；旧红册 v1 仍重算出 `3` 且只证明旧发件时点；房间改号后旧日票按当时柜表核物。新增 `tests/test_custody_reconciliation.py` 共 14 个用例，连同原有 11 个值班磁带用例一起通过（全仓 25 个用例）。

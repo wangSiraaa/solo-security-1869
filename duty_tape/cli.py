@@ -9,6 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List
 
+from .custody import CustodyError
+from .custody_cli import add_custody_parser
 from .protocol import ProtocolError, build_artifact, dependency_pin, seal_artifact, write_tape
 from .query import QueryEndpoint, QueryError
 from .receiver import RecoveryError, RecoveryTerminal
@@ -385,6 +387,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int, default=8765)
     sp.set_defaults(func=cmd_serve)
 
+    add_custody_parser(sub)
+
     return p
 
 
@@ -393,7 +397,7 @@ def main(argv: List[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (RecoveryError, QueryError, ReceiptError, ProtocolError, OSError) as e:
+    except (RecoveryError, QueryError, ReceiptError, ProtocolError, CustodyError, OSError) as e:
         _print_json({"error": str(e)})
         return 1
 
